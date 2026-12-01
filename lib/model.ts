@@ -1,36 +1,42 @@
-// Token Radar's scoring model, radar-2. It turns the sealed DefiLlama snapshot into a
-// ranked board of pre-token protocols, each carrying an implied value and a six-step farm
+// Token Radar's scoring model, radar-3. It turns the sealed DefiLlama snapshot into a
+// ranked board of pre-token protocols, each carrying an implied value and a five-step farm
 // plan, plus the live-token protocols set aside for the dashboard's comparison tab.
 //
 // The model reads only the snapshot's own figures — TVL, the seven-day change and the
 // listing date — and never special-cases a protocol by name. Implied value is a power law
-// in TVL with diminishing returns, bent by two further factors: an asymmetric growth
-// multiplier, where a fall bites harder than the same rise lifts, and a maturity ladder
-// that rewards a long life with no token on record.
+// in TVL with strong diminishing returns, bent by two further factors: a symmetric growth
+// multiplier, where a rise and a fall of the same size move the score by the same amount,
+// and a maturity ladder of flat tiers that rewards a long life with no token on record.
 //
-//   implied = round(0.9 * tvl_usd ^ 0.85 * growth * maturity), at least 1
+//   implied = round(1.15 * tvl_usd ^ 0.72 * growth * maturity), at least 1
 //
-// Growth is the weekly change clamped to [-80, +300] percent, then weighted 0.6 when up
-// and 0.9 when down, with the multiplier itself clamped to [0.28, 2.8]. Maturity is a
-// flat 0.75 under 90 days, then a ramp that climbs 0.75 -> 0.95 over the first year,
-// 0.95 -> 1.10 over the second, 1.10 -> 1.20 over the third, and stays at 1.25 after
-// three years. A protocol with no listing date scores 0.95, between the young discount
-// and the first-year ramp. Every number below is a round choice written down once, so
-// the dashboard can print the same formula the board was scored with.
+// Growth is the weekly change clamped to [-60, +200] percent, then weighted 0.5 in both
+// directions, with the multiplier itself clamped to [0.5, 2.0]. Maturity is a flat tier:
+// 0.60 under 30 days, 0.80 from 30 to 180 days, 0.95 from 180 days to a year, 1.05 in
+// year two, 1.15 in year three, and 1.25 after three years. A protocol with no listing
+// date scores 0.85, between the early tiers and the first-year tier. Every number below
+// is a round choice written down once, so the dashboard can print the same formula the
+// board was scored with.
 
-const BASE_COEF = 0.9;
-const BASE_EXP = 0.85;
-const GROWTH_MIN = -80;
-const GROWTH_MAX = 300;
-const GROWTH_UP = 0.6;
-const GROWTH_DOWN = 0.9;
-const GROWTH_MULT_MIN = 0.28;
-const GROWTH_MULT_MAX = 2.8;
-const AGE_YOUNG_DAYS = 90;
-const AGE_YOUNG_MULT = 0.75;
-const AGE_UNKNOWN_MULT = 0.95;
-const AGE_CAP_DAYS = 1095;
-const AGE_CAP_MULT = 1.25;
+const BASE_COEF = 1.15;
+const BASE_EXP = 0.72;
+const GROWTH_MIN = -60;
+const GROWTH_MAX = 200;
+const GROWTH_WEIGHT = 0.5;
+const GROWTH_MULT_MIN = 0.5;
+const GROWTH_MULT_MAX = 2.0;
+const AGE_TIER_1_DAYS = 30;
+const AGE_TIER_1_MULT = 0.6;
+const AGE_TIER_2_DAYS = 180;
+const AGE_TIER_2_MULT = 0.8;
+const AGE_TIER_3_DAYS = 365;
+const AGE_TIER_3_MULT = 0.95;
+const AGE_TIER_4_DAYS = 730;
+const AGE_TIER_4_MULT = 1.05;
+const AGE_TIER_5_DAYS = 1095;
+const AGE_TIER_5_MULT = 1.15;
+const AGE_VETERAN_MULT = 1.25;
+const AGE_UNKNOWN_MULT = 0.85;
 const WATCHLIST_FLOOR_FALLBACK = 50_000_000;
 const EARLY_ROWS = 200;
 const LIVE_SET_SIZE = 24;
@@ -111,14 +117,21 @@ export type RadarData = {
     base_exponent: number;
     growth_floor: number;
     growth_cap: number;
-    growth_up_weight: number;
-    growth_down_weight: number;
+    growth_weight: number;
     growth_mult_cap: number;
     growth_mult_floor: number;
-    maturity_young: number;
+    maturity_tier1_days: number;
+    maturity_tier1: number;
+    maturity_tier2_days: number;
+    maturity_tier2: number;
+    maturity_tier3_days: number;
+    maturity_tier3: number;
+    maturity_tier4_days: number;
+    maturity_tier4: number;
+    maturity_tier5_days: number;
+    maturity_tier5: number;
+    maturity_veteran: number;
     maturity_unknown: number;
-    maturity_cap: number;
-    maturity_cap_days: number;
   };
 };
 
@@ -162,41 +175,33 @@ function ageDays(listedAt: string | null, asOf: string): number | null {
   return Math.max(0, end - start);
 }
 
-/** A straight ramp: `start`, rising by `rise` over `span` days, `into` days along it. */
-function ramp(start: number, rise: number, into: number, span: number): number {
-  return start + (rise * into) / span;
-}
-
 /**
- * The growth multiplier. Weekly change is clamped first, then up moves count 0.6 and
- * down moves 0.9 — a fall of x% cuts the score by half again as much as a rise of x%
- * lifts it — and the multiplier itself is clamped to [0.28, 2.8]. No report counts as 0.
+ * The growth multiplier. Weekly change is clamped first, then up and down moves count
+ * the same 0.5 — a fall of x% cuts the score by exactly as much as a rise of x% lifts
+ * it — and the multiplier itself is clamped to [0.5, 2.0]. No report counts as 0.
  */
 function growthMultiplier(change7d: number | null): number {
   const change =
     change7d === null || change7d === undefined
       ? 0
       : Math.min(GROWTH_MAX, Math.max(GROWTH_MIN, change7d));
-  const raw =
-    change >= 0
-      ? 1 + (change / 100) * GROWTH_UP
-      : 1 + (change / 100) * GROWTH_DOWN;
+  const raw = 1 + (change / 100) * GROWTH_WEIGHT;
   return Math.min(GROWTH_MULT_MAX, Math.max(GROWTH_MULT_MIN, raw));
 }
 
 /**
- * The maturity multiplier. Under 90 days the young discount applies; then the ladder
- * climbs in three straight ramps — 0.75 to 0.95 across the rest of year one, 0.95 to
- * 1.10 across year two, 1.10 to 1.20 across year three — and stays at the cap afterwards.
- * An unlisted protocol takes the unknown-age value in between.
+ * The maturity multiplier. Flat tiers by age with no token: under 30 days 0.60, 30 to
+ * 180 days 0.80, 180 days to a year 0.95, year two 1.05, year three 1.15, and 1.25 after
+ * three years. An unlisted protocol takes the unknown-age value in between.
  */
 function maturityMultiplier(age: number | null): number {
   if (age === null || age === undefined) return AGE_UNKNOWN_MULT;
-  if (age < AGE_YOUNG_DAYS) return AGE_YOUNG_MULT;
-  if (age < 365) return ramp(0.75, 0.2, age - 90, 275);
-  if (age < 730) return ramp(0.95, 0.15, age - 365, 365);
-  if (age < AGE_CAP_DAYS) return ramp(1.1, 0.1, age - 730, 365);
-  return AGE_CAP_MULT;
+  if (age < AGE_TIER_1_DAYS) return AGE_TIER_1_MULT;
+  if (age < AGE_TIER_2_DAYS) return AGE_TIER_2_MULT;
+  if (age < AGE_TIER_3_DAYS) return AGE_TIER_3_MULT;
+  if (age < AGE_TIER_4_DAYS) return AGE_TIER_4_MULT;
+  if (age < AGE_TIER_5_DAYS) return AGE_TIER_5_MULT;
+  return AGE_VETERAN_MULT;
 }
 
 /** Four decimals, for the multipliers the board and the dashboard print. */
@@ -380,25 +385,25 @@ function homeChain(protocol: SnapshotProtocol): string {
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
 function capitalFor(protocol: SnapshotProtocol): number {
-  if (protocol.tvl_usd >= 5_000_000_000) return 300;
-  if (protocol.tvl_usd >= 1_000_000_000) return 200;
-  if (protocol.tvl_usd >= 100_000_000) return 100;
-  return 50;
+  if (protocol.tvl_usd >= 5_000_000_000) return 250;
+  if (protocol.tvl_usd >= 1_000_000_000) return 150;
+  if (protocol.tvl_usd >= 100_000_000) return 75;
+  return 40;
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
 function holdDaysFor(age: number | null): number {
-  if (age === null || age === undefined) return 45;
-  if (age < 180) return 60;
-  if (age < 365) return 45;
-  return 30;
+  if (age === null || age === undefined) return 40;
+  if (age < 180) return 50;
+  if (age < 365) return 35;
+  return 21;
 }
 
 /** The gas a single transaction costs on the protocol's main chain, in whole dollars. */
 function gasFor(chain: string): number {
-  if (chain === 'Ethereum') return 12;
-  if (chain === 'Bitcoin') return 6;
-  return 2;
+  if (chain === 'Ethereum') return 10;
+  if (chain === 'Bitcoin') return 5;
+  return 1;
 }
 
 /** The category's one action, in the words a farmer can follow. */
@@ -428,6 +433,22 @@ function actionFor(protocol: SnapshotProtocol, capital: number, chain: string): 
   if (c.includes('decentralized btc') || c.includes('anchor btc')) return `Deposit $${capital} of BTC through ${name} on ${chain} and keep the receipt token.`;
   if (c.includes('cedefi')) return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
+}
+
+/** The category's stake-or-lock step: the receipt token goes to work a second time. */
+function stakeFor(protocol: SnapshotProtocol, chain: string): string {
+  const c = (protocol.category ?? '').toLowerCase();
+  const name = protocol.name;
+  if (c.includes('staking pool') || c.includes('restak')) return `Stake the receipt token from the deposit in ${name}'s own staking contract on ${chain} so the same capital earns a second layer of rewards.`;
+  if (c.includes('dex') || c.includes('liquidity manager')) return `Lock the LP receipt in ${name}'s gauge or staking contract on ${chain} so the liquidity position earns the protocol's own rewards on top of fees.`;
+  if (c.includes('yield') || c.includes('farm') || c.includes('aggregator')) return `Stake the vault receipt token in ${name}'s rewards contract on ${chain} instead of leaving it unstaked in your wallet.`;
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return `Lock the supply receipt token in ${name}'s incentive module on ${chain} so the borrow and the supply both count toward the farm.`;
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('options') || c.includes('basis')) return `Stake the margin receipt in ${name}'s staking module on ${chain} so the trading account also earns the protocol's own rewards.`;
+  if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return `Lock the vault shares in ${name}'s staking contract on ${chain} for the full term instead of holding them unlocked.`;
+  if (c.includes('stable') || c.includes('dual-token')) return `Stake the stable asset receipt in ${name}'s rewards pool on ${chain} so the holding earns the protocol's own rewards.`;
+  if (c.includes('rwa')) return `Lock the yield-bearing asset in ${name}'s staking vault on ${chain} so the holding earns a second layer of rewards.`;
+  if (c.includes('governance')) return `Lock the deposit in ${name}'s governance staking on ${chain} so the same capital also carries voting weight.`;
+  return `Stake or lock the position's receipt token in ${name}'s rewards contract on ${chain} so the same capital counts twice.`;
 }
 
 /** The category's weekly qualifying action, so the position is active in more than one snapshot. */
@@ -464,9 +485,10 @@ function stepText(step: { text: string; cost: string; time: string }): string {
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan
- * is derived from the protocol's own record (category, chains, TVL, age), never from
- * a hand-written list of names.
+ * A protocol's farm plan: five steps — verify, supply, stake, use the dApp, then
+ * monitor and exit — each an action with a cost and a time. The plan is derived from
+ * the protocol's own record (category, chains, TVL, age), never from a hand-written
+ * list of names.
  */
 function farmSteps(protocol: SnapshotProtocol, age: number | null): string[] {
   const chain = homeChain(protocol);
@@ -474,12 +496,13 @@ function farmSteps(protocol: SnapshotProtocol, age: number | null): string[] {
   const hold = holdDaysFor(age);
   const gas = gasFor(chain);
   const action = actionFor(protocol, capital, chain);
+  const stake = stakeFor(protocol, chain);
   const weekly = weeklyFor(protocol);
   const steps: { text: string; cost: string; time: string }[] = [
     {
-      text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline on paper.`,
-      cost: `about $${gas} of gas for the first transaction on ${chain}`,
-      time: '5 minutes',
+      text: `Verify ${protocol.name} first: open the protocol's own site and points page from the link it publishes, and confirm the wallet you will farm with is the one the page shows.`,
+      cost: 'no fee to check, and never pay to claim',
+      time: '10 minutes',
     },
     {
       text: action,
@@ -487,24 +510,19 @@ function farmSteps(protocol: SnapshotProtocol, age: number | null): string[] {
       time: '15 minutes to set up',
     },
     {
-      text: weekly,
+      text: stake,
+      cost: `about $${gas} of gas`,
+      time: '10 minutes',
+    },
+    {
+      text: `Use the dApp itself once a week: ${weekly}`,
       cost: `about $${gas} of gas a week`,
       time: '10 minutes a week',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
-      cost: `the $${capital} stays in the position`,
-      time: `${hold} days`,
-    },
-    {
-      text: `Before you withdraw from ${protocol.name}, open the protocol's own points or rewards page and claim only from the link it publishes.`,
-      cost: 'no fee to check, and never pay to claim',
-      time: '10 minutes',
-    },
-    {
-      text: `Write the wallet, the dates and every transaction hash in a farm log, then unwind the position on ${chain} slowly instead of all at once.`,
-      cost: 'nothing but the log',
-      time: '5 minutes to log, 1 day to unwind',
+      text: `Hold the position for at least ${hold} days, check the points page every week, then unwind the position on ${chain} slowly over a day instead of all at once, claiming only from the protocol's own published link.`,
+      cost: `the $${capital} stays in the position, plus about $${gas} of gas to unwind`,
+      time: `${hold} days to hold, 1 day to unwind`,
     },
   ];
   return steps.map(stepText);
@@ -517,14 +535,21 @@ function modelForDashboard(): RadarData['model'] {
     base_exponent: BASE_EXP,
     growth_floor: GROWTH_MIN,
     growth_cap: GROWTH_MAX,
-    growth_up_weight: GROWTH_UP,
-    growth_down_weight: GROWTH_DOWN,
+    growth_weight: GROWTH_WEIGHT,
     growth_mult_cap: GROWTH_MULT_MAX,
     growth_mult_floor: GROWTH_MULT_MIN,
-    maturity_young: AGE_YOUNG_MULT,
+    maturity_tier1_days: AGE_TIER_1_DAYS,
+    maturity_tier1: AGE_TIER_1_MULT,
+    maturity_tier2_days: AGE_TIER_2_DAYS,
+    maturity_tier2: AGE_TIER_2_MULT,
+    maturity_tier3_days: AGE_TIER_3_DAYS,
+    maturity_tier3: AGE_TIER_3_MULT,
+    maturity_tier4_days: AGE_TIER_4_DAYS,
+    maturity_tier4: AGE_TIER_4_MULT,
+    maturity_tier5_days: AGE_TIER_5_DAYS,
+    maturity_tier5: AGE_TIER_5_MULT,
+    maturity_veteran: AGE_VETERAN_MULT,
     maturity_unknown: AGE_UNKNOWN_MULT,
-    maturity_cap: AGE_CAP_MULT,
-    maturity_cap_days: AGE_CAP_DAYS,
   };
 }
 
@@ -537,7 +562,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const live = selectLive(snapshot);
   const radar: RadarData = {
     as_of: snapshot.as_of,
-    model_version: 'radar-2',
+    model_version: 'radar-3',
     watchlist_size: snapshot.watchlist.length,
     floor_usd: snapshot.floor_usd,
     early_size: board.filter((row) => !snapshot.watchlist.includes(row.slug)).length,
@@ -633,4 +658,3 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
 export function dataScript(radar: RadarData): string {
   return `window.RADAR = ${JSON.stringify(radar)};\n`;
 }
-

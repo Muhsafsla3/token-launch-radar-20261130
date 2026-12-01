@@ -1,4 +1,4 @@
-// Token Radar's dawn dashboard, model radar-3. It reads window.RADAR (written beside
+// Token Radar's steel dashboard, model radar-4. It reads window.RADAR (written beside
 // dashboard/ by main.ts) and renders the ranked board, a filterable table, a per-protocol detail
 // drawer with the model's own inputs and the protocol's farm plan. No network: every byte it
 // shows is in data.js. The hash carries the view, so a link can open one state directly:
@@ -33,16 +33,13 @@
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
   function maturityOf(age, model) {
     if (age === null || age === undefined) return model.maturity_unknown;
-    if (age < model.maturity_tier1_days) return model.maturity_tier1;
-    if (age < model.maturity_tier2_days) return model.maturity_tier2;
-    if (age < model.maturity_tier3_days) return model.maturity_tier3;
-    if (age < model.maturity_tier4_days) return model.maturity_tier4;
-    if (age < model.maturity_tier5_days) return model.maturity_tier5;
-    return model.maturity_veteran;
+    var span = Math.log(1 + model.maturity_ref_days / model.maturity_scale_days);
+    return model.maturity_base + model.maturity_gain * (Math.log(1 + age / model.maturity_scale_days) / span);
   }
   function impliedOf(row, model) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = Math.min(model.growth_mult_cap, Math.max(model.growth_mult_floor, 1 + (growth / 100) * model.growth_weight));
+    var weight = growth >= 0 ? model.growth_up_weight : model.growth_down_weight;
+    var growthMult = Math.min(model.growth_mult_cap, Math.max(model.growth_mult_floor, 1 + (growth / 100) * weight));
     var base = model.base_coefficient * Math.pow(row.tvl_usd, model.base_exponent);
     return Math.max(1, Math.round(base * growthMult * maturityOf(row.age_days, model)));
   }
@@ -272,12 +269,12 @@
         'implied = round( ' + m.base_coefficient + ' x tvl_usd ^ ' + m.base_exponent + ' x growth x maturity )'
       ),
       el('div', { class: 'formula' },
-        'growth = clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100, then 1 + growth x ' + m.growth_weight + ' in both directions (cap ' + m.growth_mult_cap + ', floor ' + m.growth_mult_floor + ')'
+        'growth = clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100, then 1 + growth x ' + m.growth_up_weight + ' when it rises, 1 + growth x ' + m.growth_down_weight + ' when it falls (cap ' + m.growth_mult_cap + ', floor ' + m.growth_mult_floor + ') — a rising week is believed almost in full, a falling week is discounted'
       ),
       el('div', { class: 'formula' },
-        'maturity = flat tiers by age with no token: under ' + m.maturity_tier1_days + ' days ' + m.maturity_tier1 + ', under ' + m.maturity_tier2_days + ' days ' + m.maturity_tier2 + ', under ' + m.maturity_tier3_days + ' days ' + m.maturity_tier3 + ', under ' + m.maturity_tier4_days + ' days ' + m.maturity_tier4 + ', under ' + m.maturity_tier5_days + ' days ' + m.maturity_tier5 + ', after that ' + m.maturity_veteran + '; unknown age ' + m.maturity_unknown
+        'maturity = ' + m.maturity_base + ' + ' + m.maturity_gain + ' x ln(1 + age / ' + m.maturity_scale_days + ') / ln(1 + ' + m.maturity_ref_days + ' / ' + m.maturity_scale_days + '): a smooth ramp, 0.60 at listing, about 0.89 at one year, 1.10 at four years, no cliffs; unknown age ' + m.maturity_unknown
       ),
-      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token. A fall in TVL cuts the score by exactly as much as the same rise lifts it, and size has strong diminishing returns: a protocol ten times bigger is worth about five times as much, not ten. The early radar is every pre-token protocol below the watchlist floor that passes the same shape of test the watchlist uses, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token. Size is close to linear here: a protocol ten times bigger is worth about eight times as much, not ten. The early radar is every pre-token protocol below the watchlist floor that passes the same shape of test the watchlist uses, and the live-token protocols are set aside with their market caps shown.' })
     );
   }
 
@@ -289,13 +286,13 @@
     if (row.tvl_usd >= 1e9) parts.push('one of the largest pre-token TVLs on the board');
     else if (row.tvl_usd >= 1e8) parts.push('a large pre-token TVL');
     else parts.push('a smaller TVL, so the power-law base keeps it modest');
-    if (row.change_7d !== null && row.change_7d >= 20) parts.push('fast seven-day growth lifts the score');
-    else if (row.change_7d !== null && row.change_7d < 0) parts.push('a falling seven-day TVL cuts the score by exactly as much as the same rise would lift it');
+    if (row.change_7d !== null && row.change_7d >= 20) parts.push('fast seven-day growth lifts the score at nearly full weight');
+    else if (row.change_7d !== null && row.change_7d < 0) parts.push('a falling seven-day TVL cuts the score only lightly, because falls are discounted to weight 0.35');
     else if (row.change_7d !== null) parts.push('flat seven-day growth, so the score rests on size and age');
     else parts.push('no seven-day growth reported, so growth counts as zero');
-    if (row.age_days !== null && row.age_days >= 1095) parts.push('three years or more with no token on record, the top maturity tier');
-    else if (row.age_days !== null && row.age_days >= 365) parts.push('over a year with no token on record');
-    else if (row.age_days !== null && row.age_days < 30) parts.push('listed under 30 days ago, so the youngest maturity tier applies');
+    if (row.age_days !== null && row.age_days >= 1460) parts.push('four years or more with no token on record, near the top of the maturity ramp');
+    else if (row.age_days !== null && row.age_days >= 365) parts.push('over a year with no token on record, well up the maturity ramp');
+    else if (row.age_days !== null && row.age_days < 30) parts.push('listed under 30 days ago, so maturity sits near the bottom of the ramp');
     else if (row.age_days !== null) parts.push('months of history with no token on record');
     else parts.push('no listing date reported, so maturity uses the unknown-age value');
     return parts.join('; ') + '.';

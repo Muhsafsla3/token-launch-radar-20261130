@@ -1,27 +1,34 @@
-// Token Radar — radar-3: the scoring model for "Build the best token launch radar".
+// Token Radar — radar-4: the scoring model for "Build the best token launch radar".
 //
 // The snapshot is a sealed DefiLlama list from 2026-11-14: 758 protocols, each with
 // a TVL, a 7-day change, a listing date, and either a traded token (a market cap, a
 // Gecko id, a symbol) or none of the three. The model ranks the protocols that
 // record no token by the value a token would carry if the protocol stayed exactly
 // as it is now — not a prediction of when a token ships, just a read of the
-// snapshot's own numbers — and writes a concrete five-step farm plan per row.
+// snapshot's own numbers — and writes a concrete seven-step farm plan per row.
 //
-//   implied = round(1.15 * TVL^0.72 * growth * maturity)
+//   implied = round(0.75 * TVL^0.90 * growth * maturity)
 //
-// The base grows slower than TVL itself (the 0.72 exponent), so a protocol ten
-// times bigger is worth about five times more, not ten. Growth moves the value
-// symmetrically either way at half weight: a protocol up 20% in a week scores
-// 1.10x, one down 20% scores 0.90x, and the weekly change is clamped to
-// [-60%, +200%] before it is applied so one wild week cannot dominate the board.
-// Maturity is a flat tier on how long the protocol has run without a token: the
-// longer it has waited, the more the market has had to price in, so the tier
-// rises from 0.60 for a newcomer under a month old to 1.25 past three years.
-// A protocol whose listing date is unknown sits at 0.85, between the young tiers.
+// The base exponent 0.90 sits close to linear, so a protocol ten times bigger is
+// worth about eight times more — size matters far more here than in a model with
+// heavy diminishing returns, but the 0.75 coefficient keeps the absolute scale
+// honest. Growth is asymmetric and reversed from the usual symmetric treatment:
+// a rising week is believed almost in full (weight 0.90), while a falling week
+// is discounted (weight 0.35), because a one-week TVL dip in a protocol that
+// records no token is usually noise, rotation or a harvest, not a verdict —
+// momentum up is signal, momentum down is mostly weather. The weekly change is
+// clamped to [-70%, +250%] before it is applied, and the multiplier is kept
+// inside [0.60, 3.00]. Maturity is a continuous logarithmic ramp on the age
+// without a token, not a tier: maturity = 0.60 + 0.50 * ln(1 + age/90) /
+// ln(1 + 1460/90), so a newcomer starts at 0.60, a one-year protocol sits near
+// 0.89, and a four-year veteran reaches 1.10, with no cliff anywhere — every
+// extra day of waiting adds a little, and no birthday jumps the score. A
+// protocol whose listing date is unknown sits at 0.78.
 //
 // Nothing here is keyed to a name. The same formula scores every row, the board
-// is sorted by the score it produces, and the farm plan is picked by category
-// and by the protocol's own first chain, TVL and age — never by a hardcoded list.
+// is sorted by the score it produces (ties broken by slug, so the order is
+// deterministic), and the farm plan is picked by category and by the protocol's
+// own first chain, TVL and age — never by a hardcoded list.
 //
 // Node 22, standard library only, no network, no clock: run it twice and every
 // byte it writes is the same.
@@ -94,20 +101,14 @@ export interface ModelParams {
   base_exponent: number;
   growth_floor: number;
   growth_cap: number;
-  growth_weight: number;
+  growth_up_weight: number;
+  growth_down_weight: number;
   growth_mult_cap: number;
   growth_mult_floor: number;
-  maturity_tier1_days: number;
-  maturity_tier1: number;
-  maturity_tier2_days: number;
-  maturity_tier2: number;
-  maturity_tier3_days: number;
-  maturity_tier3: number;
-  maturity_tier4_days: number;
-  maturity_tier4: number;
-  maturity_tier5_days: number;
-  maturity_tier5: number;
-  maturity_veteran: number;
+  maturity_base: number;
+  maturity_gain: number;
+  maturity_scale_days: number;
+  maturity_ref_days: number;
   maturity_unknown: number;
 }
 
@@ -126,40 +127,39 @@ export interface RadarData {
   model: ModelParams;
 }
 
-/** The version stamp the dashboard carries, so a reader can tell radar-3 apart. */
-export const MODEL_VERSION = 'radar-3';
+/** The version stamp the dashboard carries, so a reader can tell radar-4 apart. */
+export const MODEL_VERSION = 'radar-4';
 
-/** The base curve: 1.15 times TVL to the 0.72, rounded only when it is shown. */
-export const BASE_COEFFICIENT = 1.15;
-export const BASE_EXPONENT = 0.72;
+/** The base curve: 0.75 times TVL to the 0.90, close to linear in size. */
+export const BASE_COEFFICIENT = 0.75;
+export const BASE_EXPONENT = 0.9;
 
-/** Growth: the weekly change is clamped, then applied at half weight. */
-export const GROWTH_FLOOR = -60;
-export const GROWTH_CAP = 200;
-export const GROWTH_WEIGHT = 0.5;
-export const GROWTH_MULT_FLOOR = 0.5;
-export const GROWTH_MULT_CAP = 2;
+/** Growth: the weekly change is clamped, then applied asymmetrically — rises
+ *  at weight 0.90, falls at weight 0.35 — inside [0.60, 3.00]. */
+export const GROWTH_FLOOR = -70;
+export const GROWTH_CAP = 250;
+export const GROWTH_UP_WEIGHT = 0.9;
+export const GROWTH_DOWN_WEIGHT = 0.35;
+export const GROWTH_MULT_FLOOR = 0.6;
+export const GROWTH_MULT_CAP = 3;
 
-/** Maturity: the age in days where each tier starts, and what each tier pays. */
-export const MATURITY_TIER1_DAYS = 30;
-export const MATURITY_TIER1 = 0.6;
-export const MATURITY_TIER2_DAYS = 180;
-export const MATURITY_TIER2 = 0.8;
-export const MATURITY_TIER3_DAYS = 365;
-export const MATURITY_TIER3 = 0.95;
-export const MATURITY_TIER4_DAYS = 730;
-export const MATURITY_TIER4 = 1.05;
-export const MATURITY_TIER5_DAYS = 1095;
-export const MATURITY_TIER5 = 1.15;
-export const MATURITY_VETERAN = 1.25;
-export const MATURITY_UNKNOWN = 0.85;
+/** Maturity: a continuous log ramp, 0.60 at listing, 1.10 at four years. */
+export const MATURITY_BASE = 0.6;
+export const MATURITY_GAIN = 0.5;
+export const MATURITY_SCALE_DAYS = 90;
+export const MATURITY_REF_DAYS = 1460;
+export const MATURITY_UNKNOWN = 0.78;
 
-/** The farm's size tiers: a bigger protocol gets a bigger starter position. */
+/** The farm's size tiers: a bigger protocol gets a bigger full position, and
+ *  the probe that tests it first is roughly a third of that position. */
 export const AMOUNT_LARGE_TVL = 1_000_000_000;
-export const AMOUNT_LARGE = 150;
+export const AMOUNT_LARGE = 200;
+export const AMOUNT_LARGE_PROBE = 60;
 export const AMOUNT_MID_TVL = 100_000_000;
-export const AMOUNT_MID = 75;
-export const AMOUNT_SMALL = 40;
+export const AMOUNT_MID = 100;
+export const AMOUNT_MID_PROBE = 30;
+export const AMOUNT_SMALL = 50;
+export const AMOUNT_SMALL_PROBE = 15;
 
 /** The categories a launch radar never ranks as a token candidate: bridges and
  *  wrapped, staked or exchange products are a token that already trades, or a
@@ -309,24 +309,23 @@ export function ageDays(listedAt: string | null, asOf: string): number | null {
 }
 
 /**
- * The maturity tier for an age in days: under a month 0.60, under six months
- * 0.80, under a year 0.95, under two years 1.05, under three years 1.15, older
- * than that 1.25. An unknown age sits at 0.85, between the young tiers, so
- * missing data neither rewards nor punishes a protocol much.
+ * The maturity ramp for an age in days: a smooth logarithm, 0.60 at listing,
+ * about 0.89 at one year, 1.10 at four years, and it keeps creeping past that
+ * without ever jumping. An unknown age sits at 0.78, so missing data neither
+ * rewards nor punishes a protocol much.
  */
 export function maturityMultiplier(age: number | null): number {
   if (age === null) return MATURITY_UNKNOWN;
-  if (age < MATURITY_TIER1_DAYS) return MATURITY_TIER1;
-  if (age < MATURITY_TIER2_DAYS) return MATURITY_TIER2;
-  if (age < MATURITY_TIER3_DAYS) return MATURITY_TIER3;
-  if (age < MATURITY_TIER4_DAYS) return MATURITY_TIER4;
-  if (age < MATURITY_TIER5_DAYS) return MATURITY_TIER5;
-  return MATURITY_VETERAN;
+  const span = Math.log(1 + MATURITY_REF_DAYS / MATURITY_SCALE_DAYS);
+  return (
+    MATURITY_BASE +
+    MATURITY_GAIN * (Math.log(1 + age / MATURITY_SCALE_DAYS) / span)
+  );
 }
 
 /**
  * The weekly change the model actually uses: an unreported week counts as
- * flat, and a reported one is clamped to [-60%, +200%] so a single wild week
+ * flat, and a reported one is clamped to [-70%, +250%] so a single wild week
  * cannot set the board on its own.
  */
 export function growthPct(change7d: number | null): number {
@@ -335,16 +334,18 @@ export function growthPct(change7d: number | null): number {
 }
 
 /**
- * The growth multiplier at full precision: one plus half the clamped weekly
- * change, kept inside [0.5, 2.0]. The board shows it rounded to four places,
- * but the implied value below is computed from this exact figure, never from
- * the rounded one shown beside it.
+ * The growth multiplier at full precision: rises are believed at weight 0.90,
+ * falls are discounted to weight 0.35, and the result is kept inside
+ * [0.60, 3.00]. The board shows it rounded to four places, but the implied
+ * value below is computed from this exact figure, never from the rounded one
+ * shown beside it.
  */
 export function growthMultiplierExact(pct: number): number {
-  return clamp(1 + GROWTH_WEIGHT * (pct / 100), GROWTH_MULT_FLOOR, GROWTH_MULT_CAP);
+  const weight = pct >= 0 ? GROWTH_UP_WEIGHT : GROWTH_DOWN_WEIGHT;
+  return clamp(1 + weight * (pct / 100), GROWTH_MULT_FLOOR, GROWTH_MULT_CAP);
 }
 
-/** The unrounded base: 1.15 times TVL to the 0.72, straight from the snapshot. */
+/** The unrounded base: 0.75 times TVL to the 0.90, straight from the snapshot. */
 function baseUnrounded(tvlUsd: number): number {
   return BASE_COEFFICIENT * Math.pow(tvlUsd, BASE_EXPONENT);
 }
@@ -371,7 +372,7 @@ export function scoreProtocol(
       base_value: Math.round(baseUnrounded(protocol.tvl_usd)),
       growth_pct: pct,
       growth_multiplier: Math.round(exact * 10_000) / 10_000,
-      maturity_multiplier: maturity,
+      maturity_multiplier: Math.round(maturity * 10_000) / 10_000,
       age_days: age,
     },
     implied,
@@ -379,39 +380,40 @@ export function scoreProtocol(
 }
 
 /**
- * The starter size for a farm: $150 where TVL clears a billion, $75 where it
- * clears a hundred million, $40 everywhere smaller. The tiers are wide on
- * purpose — a farm is a probe, not a position, and the amount stays small
- * next to the protocol it probes.
+ * The farm's position sizes for a protocol's TVL: a $200 full position with a
+ * $60 probe where TVL clears a billion, $100 with a $30 probe where it clears
+ * a hundred million, $50 with a $15 probe everywhere smaller. The tiers are
+ * wide on purpose — a farm is a probe that scales up only after it works, and
+ * the amount stays small next to the protocol it probes.
  */
-export function farmAmount(tvlUsd: number): number {
-  if (tvlUsd >= AMOUNT_LARGE_TVL) return AMOUNT_LARGE;
-  if (tvlUsd >= AMOUNT_MID_TVL) return AMOUNT_MID;
-  return AMOUNT_SMALL;
+export function farmAmount(tvlUsd: number): { probe: number; full: number } {
+  if (tvlUsd >= AMOUNT_LARGE_TVL) return { probe: AMOUNT_LARGE_PROBE, full: AMOUNT_LARGE };
+  if (tvlUsd >= AMOUNT_MID_TVL) return { probe: AMOUNT_MID_PROBE, full: AMOUNT_MID };
+  return { probe: AMOUNT_SMALL_PROBE, full: AMOUNT_SMALL };
 }
 
 /**
- * What one transaction costs on a protocol's first chain: $10 on Ethereum,
- * $5 on Bitcoin, $1 everywhere else. The first chain is the one the farm
+ * What one transaction costs on a protocol's first chain: $12 on Ethereum,
+ * $6 on Bitcoin, $1 everywhere else. The first chain is the one the farm
  * actually runs on, so it is the one the gas is priced for.
  */
 export function gasFor(chain: string): number {
-  if (chain === 'Ethereum') return 10;
-  if (chain === 'Bitcoin') return 5;
+  if (chain === 'Ethereum') return 12;
+  if (chain === 'Bitcoin') return 6;
   return 1;
 }
 
 /**
- * How long a farm holds before it unwinds: fifty days for a protocol under
- * six months old, thirty-five under a year, twenty-one once it has waited a
- * year or more. A protocol with no listing date holds forty days — long
- * enough to count, short enough to stay honest about what is unknown.
+ * How long a farm holds before it unwinds: sixty days for a protocol under
+ * six months old, forty-five under a year, thirty once it has waited a year
+ * or more. A protocol with no listing date holds fifty days — long enough to
+ * count, short enough to stay honest about what is unknown.
  */
 export function holdDays(age: number | null): number {
-  if (age === null) return 40;
-  if (age < MATURITY_TIER2_DAYS) return 50;
-  if (age < MATURITY_TIER3_DAYS) return 35;
-  return 21;
+  if (age === null) return 50;
+  if (age < 180) return 60;
+  if (age < 365) return 45;
+  return 30;
 }
 
 /**
@@ -444,140 +446,149 @@ const STABLE_CATEGORIES = new Set(['Stablecoin Wrapper', 'Dual-Token Stablecoin'
 const BTC_CATEGORIES = new Set(['Anchor BTC', 'Decentralized BTC']);
 const PAY_CATEGORIES = new Set(['Payments', 'Crypto Card Issuer']);
 
-/** Step one, the same for every row: verify before a cent moves. */
-function stepVerify(name: string): string {
+/** Step one, the same for every row: research before a cent moves. */
+function stepResearch(name: string, category: string | null, chain: string): string {
   return (
-    `Verify ${name} first: open the protocol's own site and points page from ` +
-    `the link it publishes, and confirm the wallet you will farm with is the ` +
-    `one the page shows. Cost: no fee to check, and never pay to claim. ` +
-    `Time: 10 minutes.`
+    `Research ${name} first: read its docs and points page, check the ${category ?? 'protocol'} ` +
+    `contracts on ${chain} against the addresses the protocol itself publishes, and note ` +
+    `which actions earn points. Cost: no fee to research, and never pay to claim. ` +
+    `Time: 30 minutes.`
   );
 }
 
-/** Step two: put the starter position on, in the protocol's own shape. */
-function stepEnter(
+/** Step two: run a small probe in the protocol's own shape, before scaling. */
+function stepProbe(
   category: string | null,
   name: string,
   chain: string,
-  amount: number,
+  probe: number,
   gas: number,
 ): string {
-  const cost = `Cost: $${amount} of capital and about $${gas} of gas. Time: 15 minutes to set up.`;
+  const cost = `Cost: $${probe} of capital and about $${gas} of gas. Time: 15 minutes to set up.`;
   if (category !== null && VAULT_CATEGORIES.has(category)) {
-    return (
-      `Deposit $${amount} into a ${name} curated vault on ${chain} and keep ` +
-      `the shares for the full term. ${cost}`
-    );
+    return `Test ${name} with a $${probe} probe deposit into one curated vault on ${chain} and watch the shares settle before scaling. ${cost}`;
   }
   if (category !== null && LEND_CATEGORIES.has(category)) {
-    return (
-      `Supply $${amount} of USDC to ${name} on ${chain}, borrow a small amount ` +
-      `against it, and keep the position open. ${cost}`
-    );
+    return `Test ${name} by supplying $${probe} of USDC on ${chain} and borrowing a tiny amount against it to confirm the market works. ${cost}`;
   }
   if (category === 'Uncollateralized Lending') {
-    return (
-      `Lend $${amount} of USDC through ${name}'s uncollateralized pool on ` +
-      `${chain} and keep the loan book open. ${cost}`
-    );
+    return `Test ${name} by lending $${probe} of USDC through its uncollateralized pool on ${chain} and confirming the loan book records it. ${cost}`;
   }
   if (category !== null && DEX_CATEGORIES.has(category)) {
-    return (
-      `Provide $${amount} of liquidity to ${name}'s deepest pool on ${chain} ` +
-      `and keep the position in range. ${cost}`
-    );
+    return `Test ${name} with $${probe} of liquidity in its deepest pool on ${chain} and confirm the position earns fees before adding more. ${cost}`;
   }
   if (category === 'Liquidity Manager') {
-    return (
-      `Deposit $${amount} into a ${name} managed liquidity vault on ${chain} ` +
-      `and keep the shares. ${cost}`
-    );
+    return `Test ${name} with a $${probe} deposit into a managed liquidity vault on ${chain} and check the shares land correctly. ${cost}`;
   }
   if (category !== null && FARM_CATEGORIES.has(category)) {
-    return (
-      `Deposit $${amount} of USDC into ${name}'s highest-TVL farm on ${chain} ` +
-      `and keep the position open. ${cost}`
-    );
+    return `Test ${name} by depositing $${probe} of USDC into its highest-TVL farm on ${chain} and confirming the yield starts accruing. ${cost}`;
   }
   if (category === 'Yield Aggregator') {
-    return (
-      `Deposit $${amount} of USDC into ${name}'s auto-compounding vault on ` +
-      `${chain} and let it harvest. ${cost}`
-    );
+    return `Test ${name} with $${probe} of USDC in its auto-compounding vault on ${chain} and confirm the first harvest lands. ${cost}`;
   }
   if (category === 'RWA') {
-    return (
-      `Mint $${amount} of ${name}'s yield-bearing asset on ${chain} and hold ` +
-      `it in your wallet. ${cost}`
-    );
+    return `Test ${name} by minting $${probe} of its yield-bearing asset on ${chain} and holding it in your wallet for a day. ${cost}`;
   }
   if (category !== null && MARGIN_CATEGORIES.has(category)) {
-    return (
-      `Deposit $${amount} of USDC as margin on ${name} on ${chain} and open ` +
-      `one small hedged position. ${cost}`
-    );
+    return `Test ${name} by depositing $${probe} of USDC as margin on ${chain} and opening one tiny hedged position to confirm fills. ${cost}`;
   }
   if (category === 'Basis Trading') {
-    return (
-      `Deposit $${amount} of USDC into ${name}'s basis trade vault on ${chain} ` +
-      `and keep the position open. ${cost}`
-    );
+    return `Test ${name} with $${probe} of USDC in its basis trade vault on ${chain} and confirm the position opens cleanly. ${cost}`;
   }
   if (category !== null && STAKE_CATEGORIES.has(category)) {
-    return (
-      `Stake $${amount} of the chain's staking asset through ${name} on ` +
-      `${chain} and keep the receipt token. ${cost}`
-    );
+    return `Test ${name} by staking $${probe} of the chain's staking asset through it on ${chain} and confirming the receipt token arrives. ${cost}`;
   }
   if (category === 'Chain') {
-    return (
-      `Bridge $${amount} of USDC to ${name}'s chain and use one of its native ` +
-      `apps. ${cost}`
-    );
+    return `Test ${name} by bridging $${probe} of USDC to its chain and using one native app there. ${cost}`;
   }
   if (category !== null && STABLE_CATEGORIES.has(category)) {
-    return (
-      `Mint or deposit $${amount} of the stable asset through ${name} on ` +
-      `${chain} and hold it in the protocol. ${cost}`
-    );
+    return `Test ${name} by minting or depositing $${probe} of the stable asset on ${chain} and confirming the balance shows. ${cost}`;
   }
   if (category !== null && BTC_CATEGORIES.has(category)) {
-    return (
-      `Deposit $${amount} of BTC through ${name} on ${chain} and keep the ` +
-      `receipt token. ${cost}`
-    );
+    return `Test ${name} by depositing $${probe} of BTC on ${chain} and confirming the receipt token arrives. ${cost}`;
   }
   if (category !== null && PAY_CATEGORIES.has(category)) {
-    return (
-      `Top up $${amount} through ${name} on ${chain} and make one real ` +
-      `payment with it. ${cost}`
-    );
+    return `Test ${name} by topping up $${probe} on ${chain} and making one small real payment with it. ${cost}`;
   }
   if (category === 'Governance Incentives') {
-    return (
-      `Deposit $${amount} into ${name} on ${chain} and vote once on an open ` +
-      `proposal. ${cost}`
-    );
+    return `Test ${name} by depositing $${probe} on ${chain} and voting once on an open proposal. ${cost}`;
   }
   if (category === 'Insurance') {
-    return (
-      `Buy $${amount} of cover from ${name} on ${chain} and keep the policy ` +
-      `active. ${cost}`
-    );
+    return `Test ${name} by buying $${probe} of cover on ${chain} and confirming the policy is active. ${cost}`;
   }
   if (category === 'Prediction Market') {
-    return (
-      `Fund $${amount} on ${name} and place one position in an open market ` +
-      `on ${chain}. ${cost}`
-    );
+    return `Test ${name} by funding $${probe} on it and placing one small position in an open market on ${chain}. ${cost}`;
   }
-  return (
-    `Deposit $${amount} of USDC into ${name} on ${chain} and keep the ` +
-    `position open. ${cost}`
-  );
+  return `Test ${name} by depositing $${probe} of USDC on ${chain} and confirming the position shows on its page. ${cost}`;
 }
 
-/** Step three: lock or stake the receipt, so the same capital counts twice. */
+/** Step three: scale the probe to the full position once it has settled. */
+function stepScale(
+  category: string | null,
+  name: string,
+  chain: string,
+  full: number,
+  gas: number,
+): string {
+  const cost = `Cost: $${full} of capital in total and about $${gas} of gas. Time: 15 minutes to scale up.`;
+  if (category !== null && VAULT_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} across the best ${name} curated vaults on ${chain} and keep the shares for the full term. ${cost}`;
+  }
+  if (category !== null && LEND_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of USDC supplied to ${name} on ${chain}, keep a small borrow open, and leave the position alone. ${cost}`;
+  }
+  if (category === 'Uncollateralized Lending') {
+    return `Scale the probe to $${full} of USDC lent through ${name}'s uncollateralized pool on ${chain} and keep the loan book open. ${cost}`;
+  }
+  if (category !== null && DEX_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of liquidity in ${name}'s deepest pool on ${chain} and keep the position in range. ${cost}`;
+  }
+  if (category === 'Liquidity Manager') {
+    return `Scale the probe to $${full} in a ${name} managed liquidity vault on ${chain} and keep the shares. ${cost}`;
+  }
+  if (category !== null && FARM_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of USDC in ${name}'s highest-TVL farm on ${chain} and keep the position open. ${cost}`;
+  }
+  if (category === 'Yield Aggregator') {
+    return `Scale the probe to $${full} of USDC in ${name}'s auto-compounding vault on ${chain} and let it harvest. ${cost}`;
+  }
+  if (category === 'RWA') {
+    return `Scale the probe to $${full} of ${name}'s yield-bearing asset on ${chain} and hold it in your wallet. ${cost}`;
+  }
+  if (category !== null && MARGIN_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of USDC as margin on ${name} on ${chain} and keep one small hedged position open. ${cost}`;
+  }
+  if (category === 'Basis Trading') {
+    return `Scale the probe to $${full} of USDC in ${name}'s basis trade vault on ${chain} and keep the position open. ${cost}`;
+  }
+  if (category !== null && STAKE_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of the chain's staking asset staked through ${name} on ${chain} and keep the receipt token. ${cost}`;
+  }
+  if (category === 'Chain') {
+    return `Scale the probe to $${full} of USDC bridged to ${name}'s chain and use one of its native apps each week. ${cost}`;
+  }
+  if (category !== null && STABLE_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of the stable asset held through ${name} on ${chain}. ${cost}`;
+  }
+  if (category !== null && BTC_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} of BTC deposited through ${name} on ${chain} and keep the receipt token. ${cost}`;
+  }
+  if (category !== null && PAY_CATEGORIES.has(category)) {
+    return `Scale the probe to $${full} topped up through ${name} on ${chain} and make one real payment a week with it. ${cost}`;
+  }
+  if (category === 'Governance Incentives') {
+    return `Scale the probe to $${full} deposited in ${name} on ${chain} and vote on every proposal that opens. ${cost}`;
+  }
+  if (category === 'Insurance') {
+    return `Scale the probe to $${full} of cover bought from ${name} on ${chain} and keep the policy active. ${cost}`;
+  }
+  if (category === 'Prediction Market') {
+    return `Scale the probe to $${full} funded on ${name} and keep one position open in a market on ${chain}. ${cost}`;
+  }
+  return `Scale the probe to $${full} of USDC deposited into ${name} on ${chain} and keep the position open. ${cost}`;
+}
+
+/** Step four: lock or stake the receipt, so the same capital counts twice. */
 function stepLock(
   category: string | null,
   name: string,
@@ -586,80 +597,48 @@ function stepLock(
 ): string {
   const cost = `Cost: about $${gas} of gas. Time: 10 minutes.`;
   if (category !== null && VAULT_CATEGORIES.has(category)) {
-    return (
-      `Lock the vault shares in ${name}'s staking contract on ${chain} for ` +
-      `the full term instead of holding them unlocked. ${cost}`
-    );
+    return `Lock the vault shares in ${name}'s staking contract on ${chain} for the full term instead of holding them unlocked. ${cost}`;
   }
   if (
     category !== null &&
     (LEND_CATEGORIES.has(category) || category === 'Uncollateralized Lending')
   ) {
-    return (
-      `Lock the supply receipt token in ${name}'s incentive module on ` +
-      `${chain} so the borrow and the supply both count toward the farm. ${cost}`
-    );
+    return `Lock the supply receipt token in ${name}'s incentive module on ${chain} so the borrow and the supply both count toward the farm. ${cost}`;
   }
   if (
     category !== null &&
     (DEX_CATEGORIES.has(category) || category === 'Liquidity Manager')
   ) {
-    return (
-      `Lock the LP receipt in ${name}'s gauge or staking contract on ${chain} ` +
-      `so the liquidity position earns the protocol's own rewards on top of ` +
-      `fees. ${cost}`
-    );
+    return `Lock the LP receipt in ${name}'s gauge or staking contract on ${chain} so the liquidity position earns the protocol's own rewards on top of fees. ${cost}`;
   }
   if (
     category !== null &&
     (FARM_CATEGORIES.has(category) || category === 'Yield Aggregator')
   ) {
-    return (
-      `Stake the vault receipt token in ${name}'s rewards contract on ` +
-      `${chain} instead of leaving it unstaked in your wallet. ${cost}`
-    );
+    return `Stake the vault receipt token in ${name}'s rewards contract on ${chain} instead of leaving it unstaked in your wallet. ${cost}`;
   }
   if (category === 'RWA') {
-    return (
-      `Lock the yield-bearing asset in ${name}'s staking vault on ${chain} ` +
-      `so the holding earns a second layer of rewards. ${cost}`
-    );
+    return `Lock the yield-bearing asset in ${name}'s staking vault on ${chain} so the holding earns a second layer of rewards. ${cost}`;
   }
   if (
     category !== null &&
     (MARGIN_CATEGORIES.has(category) || category === 'Basis Trading')
   ) {
-    return (
-      `Stake the margin receipt in ${name}'s staking module on ${chain} so ` +
-      `the trading account also earns the protocol's own rewards. ${cost}`
-    );
+    return `Stake the margin receipt in ${name}'s staking module on ${chain} so the trading account also earns the protocol's own rewards. ${cost}`;
   }
   if (category !== null && STAKE_CATEGORIES.has(category)) {
-    return (
-      `Stake the receipt token from the deposit in ${name}'s own staking ` +
-      `contract on ${chain} so the same capital earns a second layer of ` +
-      `rewards. ${cost}`
-    );
+    return `Stake the receipt token from the deposit in ${name}'s own staking contract on ${chain} so the same capital earns a second layer of rewards. ${cost}`;
   }
   if (category !== null && STABLE_CATEGORIES.has(category)) {
-    return (
-      `Stake the stable asset receipt in ${name}'s rewards pool on ${chain} ` +
-      `so the holding earns the protocol's own rewards. ${cost}`
-    );
+    return `Stake the stable asset receipt in ${name}'s rewards pool on ${chain} so the holding earns the protocol's own rewards. ${cost}`;
   }
   if (category === 'Governance Incentives') {
-    return (
-      `Lock the deposit in ${name}'s governance staking on ${chain} so the ` +
-      `same capital also carries voting weight. ${cost}`
-    );
+    return `Lock the deposit in ${name}'s governance staking on ${chain} so the same capital also carries voting weight. ${cost}`;
   }
-  return (
-    `Stake or lock the position's receipt token in ${name}'s rewards ` +
-    `contract on ${chain} so the same capital counts twice. ${cost}`
-  );
+  return `Stake or lock the position's receipt token in ${name}'s rewards contract on ${chain} so the same capital counts twice. ${cost}`;
 }
 
-/** Step four: use the dApp itself once a week, so the wallet stays active. */
+/** Step five: use the dApp itself once a week, so the wallet stays active. */
 function stepWeekly(
   category: string | null,
   name: string,
@@ -669,129 +648,110 @@ function stepWeekly(
   const lead = 'Use the dApp itself once a week: ';
   const cost = `Cost: about $${gas} of gas a week. Time: 10 minutes a week.`;
   if (category !== null && VAULT_CATEGORIES.has(category)) {
-    return (
-      `${lead}Check the vault allocation once a week and move a small amount ` +
-      `between vaults if one opens. ${cost}`
-    );
+    return `${lead}Check the vault allocation once a week and move a small amount between vaults if one opens. ${cost}`;
   }
   if (
     category !== null &&
     (LEND_CATEGORIES.has(category) || category === 'Uncollateralized Lending')
   ) {
-    return (
-      `${lead}Repay a small part of the borrow and supply a little more, so ` +
-      `the position moves every week. ${cost}`
-    );
+    return `${lead}Repay a small part of the borrow and supply a little more, so the position moves every week. ${cost}`;
   }
   if (
     category !== null &&
     (DEX_CATEGORIES.has(category) || category === 'Liquidity Manager')
   ) {
-    return (
-      `${lead}Rebalance the position once a week if it drifts out of range, ` +
-      `or add a small amount of liquidity. ${cost}`
-    );
+    return `${lead}Rebalance the position once a week if it drifts out of range, or add a small amount of liquidity. ${cost}`;
   }
   if (
     category !== null &&
     (FARM_CATEGORIES.has(category) || category === 'Yield Aggregator')
   ) {
-    return (
-      `${lead}Harvest the yield once a week and re-deposit it, so the vault ` +
-      `sees fresh activity. ${cost}`
-    );
+    return `${lead}Harvest the yield once a week and re-deposit it, so the vault sees fresh activity. ${cost}`;
   }
   if (category === 'RWA') {
-    return (
-      `${lead}Claim the yield once a week and hold it in the same wallet. ${cost}`
-    );
+    return `${lead}Claim the yield once a week and hold it in the same wallet. ${cost}`;
   }
   if (
     category !== null &&
     (MARGIN_CATEGORIES.has(category) || category === 'Basis Trading')
   ) {
-    return (
-      `${lead}Close and reopen a small hedge once a week so the account ` +
-      `shows fresh volume. ${cost}`
-    );
+    return `${lead}Close and reopen a small hedge once a week so the account shows fresh volume. ${cost}`;
   }
   if (category !== null && STAKE_CATEGORIES.has(category)) {
-    return (
-      `${lead}Restake the rewards once a week instead of letting them sit ` +
-      `unclaimed. ${cost}`
-    );
+    return `${lead}Restake the rewards once a week instead of letting them sit unclaimed. ${cost}`;
   }
   if (category === 'Chain') {
-    return (
-      `${lead}Use one native app on the chain every week, such as a swap or ` +
-      `a mint. ${cost}`
-    );
+    return `${lead}Use one native app on the chain every week, such as a swap or a mint. ${cost}`;
   }
   if (category !== null && STABLE_CATEGORIES.has(category)) {
-    return (
-      `${lead}Swap a small amount in and out of the stable asset once a week ` +
-      `to keep the wallet active. ${cost}`
-    );
+    return `${lead}Swap a small amount in and out of the stable asset once a week to keep the wallet active. ${cost}`;
   }
   if (category !== null && PAY_CATEGORIES.has(category)) {
     return `${lead}Make one small payment a week through the protocol. ${cost}`;
   }
   if (category === 'Governance Incentives') {
-    return (
-      `${lead}Vote on every proposal that opens while the position is held. ${cost}`
-    );
+    return `${lead}Vote on every proposal that opens while the position is held. ${cost}`;
   }
   if (category === 'Insurance') {
-    return (
-      `${lead}Check the policy once a week and top it up if the cover ` +
-      `amount falls. ${cost}`
-    );
+    return `${lead}Check the policy once a week and top it up if the cover amount falls. ${cost}`;
   }
   if (category === 'Prediction Market') {
-    return (
-      `${lead}Settle one small market position a week on an event you follow. ${cost}`
-    );
+    return `${lead}Settle one small market position a week on an event you follow. ${cost}`;
   }
+  return `${lead}Make one qualifying action each week, such as a deposit, a swap or a vote. ${cost}`;
+}
+
+/** Step six: harvest the yield and rotate a slice into a second pool. */
+function stepRotate(
+  name: string,
+  chain: string,
+  gas: number,
+): string {
   return (
-    `${lead}Make one qualifying action each week, such as a deposit, a swap ` +
-    `or a vote. ${cost}`
+    `Harvest and rotate once a month: claim the yield ${name} has paid on ` +
+    `${chain}, keep half of it in the main position, and move the other half ` +
+    `into a second pool or vault on the same chain so the farm is not a single ` +
+    `point of failure. Cost: about $${gas} of gas per harvest. Time: 20 minutes a month.`
   );
 }
 
-/** Step five, the same for every row: hold, watch, then unwind slowly. */
+/** Step seven, the same for every row: hold, watch, then unwind slowly. */
 function stepExit(
   chain: string,
-  amount: number,
+  full: number,
   gas: number,
   hold: number,
 ): string {
   return (
     `Hold the position for at least ${hold} days, check the points page ` +
-    `every week, then unwind the position on ${chain} slowly over a day ` +
+    `every week, then unwind the position on ${chain} slowly over two days ` +
     `instead of all at once, claiming only from the protocol's own published ` +
-    `link. Cost: the $${amount} stays in the position, plus about $${gas} of ` +
-    `gas to unwind. Time: ${hold} days to hold, 1 day to unwind.`
+    `link. Cost: the $${full} stays in the position, plus about $${gas} of ` +
+    `gas to unwind. Time: ${hold} days to hold, 2 days to unwind.`
   );
 }
 
 /**
- * The five-step farm plan for one protocol: verify, enter in the protocol's
- * own shape, lock the receipt, use the dApp weekly, then hold and unwind
- * slowly. Every step carries a concrete cost and a concrete time, and the
- * amounts, the gas and the hold all come from the protocol's own TVL, first
- * chain and age — the same inputs the score is built from.
+ * The seven-step farm plan for one protocol: research, probe small, scale to
+ * the full position, lock the receipt, use the dApp weekly, harvest and
+ * rotate monthly, then hold and unwind slowly. Every step carries a concrete
+ * cost and a concrete time, and the amounts, the gas and the hold all come
+ * from the protocol's own TVL, first chain and age — the same inputs the
+ * score is built from.
  */
 export function farmSteps(protocol: Protocol, age: number | null): string[] {
   const chain = protocol.chains[0] ?? 'Ethereum';
-  const amount = farmAmount(protocol.tvl_usd);
+  const { probe, full } = farmAmount(protocol.tvl_usd);
   const gas = gasFor(chain);
   const hold = holdDays(age);
   return [
-    stepVerify(protocol.name),
-    stepEnter(protocol.category, protocol.name, chain, amount, gas),
+    stepResearch(protocol.name, protocol.category, chain),
+    stepProbe(protocol.category, protocol.name, chain, probe, gas),
+    stepScale(protocol.category, protocol.name, chain, full, gas),
     stepLock(protocol.category, protocol.name, chain, gas),
     stepWeekly(protocol.category, protocol.name, chain, gas),
-    stepExit(chain, amount, gas, hold),
+    stepRotate(protocol.name, chain, gas),
+    stepExit(chain, full, gas, hold),
   ];
 }
 
@@ -801,20 +761,14 @@ export const MODEL_PARAMS: ModelParams = {
   base_exponent: BASE_EXPONENT,
   growth_floor: GROWTH_FLOOR,
   growth_cap: GROWTH_CAP,
-  growth_weight: GROWTH_WEIGHT,
+  growth_up_weight: GROWTH_UP_WEIGHT,
+  growth_down_weight: GROWTH_DOWN_WEIGHT,
   growth_mult_cap: GROWTH_MULT_CAP,
   growth_mult_floor: GROWTH_MULT_FLOOR,
-  maturity_tier1_days: MATURITY_TIER1_DAYS,
-  maturity_tier1: MATURITY_TIER1,
-  maturity_tier2_days: MATURITY_TIER2_DAYS,
-  maturity_tier2: MATURITY_TIER2,
-  maturity_tier3_days: MATURITY_TIER3_DAYS,
-  maturity_tier3: MATURITY_TIER3,
-  maturity_tier4_days: MATURITY_TIER4_DAYS,
-  maturity_tier4: MATURITY_TIER4,
-  maturity_tier5_days: MATURITY_TIER5_DAYS,
-  maturity_tier5: MATURITY_TIER5,
-  maturity_veteran: MATURITY_VETERAN,
+  maturity_base: MATURITY_BASE,
+  maturity_gain: MATURITY_GAIN,
+  maturity_scale_days: MATURITY_SCALE_DAYS,
+  maturity_ref_days: MATURITY_REF_DAYS,
   maturity_unknown: MATURITY_UNKNOWN,
 };
 
@@ -844,10 +798,11 @@ function scoreOne(protocol: Protocol, asOf: string): Scored {
  * the floor that is not a bridge, a wrapper, a staked product or an old
  * release — the floor is a floor, not a ceiling, so the board runs past the
  * watchlist's forty rows. The rows are sorted by implied value, highest
- * first, and ranks are assigned after the sort, so rank 1 is always the
- * highest value and the values never rise as the rank rises. Protocols
- * whose token already trades are not ranked at all: the biggest twenty-four
- * of them are set aside, in TVL order, for the comparison tab.
+ * first, with ties broken by slug so the order is deterministic, and ranks
+ * are assigned after the sort, so rank 1 is always the highest value and the
+ * values never rise as the rank rises. Protocols whose token already trades
+ * are not ranked at all: the biggest twenty-four of them are set aside, in
+ * TVL order, for the comparison tab.
  */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const bySlug = new Map<string, Protocol>();
@@ -874,7 +829,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     earlyCount += 1;
   }
 
-  scored.sort((a, b) => b.implied - a.implied);
+  scored.sort((a, b) => {
+    if (b.implied !== a.implied) return b.implied - a.implied;
+    return a.protocol.slug < b.protocol.slug ? -1 : a.protocol.slug > b.protocol.slug ? 1 : 0;
+  });
 
   const board: BoardRow[] = scored.map((entry, index) => {
     const p = entry.protocol;

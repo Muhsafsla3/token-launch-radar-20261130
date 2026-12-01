@@ -1,14 +1,14 @@
-/* Token Radar's dawn theme, model radar-3. Five palette values, two radii and two families
+/* Token Radar's steel theme, model radar-4. Five palette values, two radii and two families
    are the whole style; everything else is spacing, a hairline and a type step. */
 :root {
-  --canvas: #f4f1e8;
-  --surface: #fffdf7;
-  --surface-2: #eef3ec;
-  --ink: #1c2b26;
-  --muted: #5f7268;
-  --border: #d3ddd4;
-  --accent: #0f766e;
-  --amber: #b45309;
+  --canvas: #e9edf2;
+  --surface: #ffffff;
+  --surface-2: #eef2f7;
+  --ink: #16233a;
+  --muted: #5a6b84;
+  --border: #c9d4e2;
+  --accent: #1d4ed8;
+  --amber: #d97706;
   --negative: #b91c1c;
   --radius-control: 8px;
   --radius-panel: 14px;
@@ -56,7 +56,7 @@ a { color: var(--accent); }
 .mark {
   width: 14px; height: 14px; border-radius: 50%; flex: none;
   background: var(--accent);
-  box-shadow: 0 0 0 4px rgba(15, 118, 110, 0.18);
+  box-shadow: 0 0 0 4px rgba(29, 78, 216, 0.18);
 }
 .brand-name { font-family: var(--font-num); font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .top-meta { display: flex; flex-wrap: wrap; gap: var(--step-3); justify-content: flex-end; color: var(--muted); font-size: 13px; }
@@ -78,7 +78,7 @@ a { color: var(--accent); }
 .field input { min-width: 260px; }
 .tabs { display: flex; gap: var(--step-1); padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); }
 .tabs button { min-height: 30px; padding: 0 var(--step-3); border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
-.tabs button[aria-pressed="true"] { background: var(--accent); color: #fffdf7; font-weight: 600; }
+.tabs button[aria-pressed="true"] { background: var(--accent); color: #ffffff; font-weight: 600; }
 .count { margin-left: auto; color: var(--muted); font-size: 13px; align-self: center; }
 
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-panel); overflow: hidden; }
@@ -90,7 +90,7 @@ th button { display: inline-flex; align-items: center; gap: var(--step-1); borde
 th button:hover { color: var(--ink); }
 tbody tr { cursor: pointer; }
 tbody tr:hover { background: var(--surface-2); }
-tbody tr[data-selected="true"] { background: rgba(15, 118, 110, 0.12); }
+tbody tr[data-selected="true"] { background: rgba(29, 78, 216, 0.10); }
 .num { font-family: var(--font-num); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .name { display: grid; gap: 2px; }
 .name b { font-weight: 600; }
@@ -109,7 +109,7 @@ tbody tr[data-selected="true"] { background: rgba(15, 118, 110, 0.12); }
 .empty { padding: var(--step-7) var(--step-5); text-align: center; display: grid; gap: var(--step-3); justify-items: center; }
 .empty p { color: var(--muted); }
 .button { min-height: 36px; padding: 0 var(--step-4); border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); color: var(--ink); }
-.button.primary { background: var(--accent); border-color: var(--accent); color: #fffdf7; font-weight: 600; }
+.button.primary { background: var(--accent); border-color: var(--accent); color: #ffffff; font-weight: 600; }
 
 .detail {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 92vw); z-index: 10;
@@ -118,7 +118,7 @@ tbody tr[data-selected="true"] { background: rgba(15, 118, 110, 0.12); }
 }
 .detail[hidden] { display: none; }
 .detail { margin: 0 0 0 auto; max-height: 100%; }
-.detail::backdrop { background: rgba(28, 43, 38, 0.45); }
+.detail::backdrop { background: rgba(22, 35, 58, 0.45); }
 .detail-head { display: flex; align-items: start; justify-content: space-between; gap: var(--step-4); }
 .detail-head > div { min-width: 0; }
 .detail-head .sub { overflow-wrap: anywhere; }
